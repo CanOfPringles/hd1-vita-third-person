@@ -1,0 +1,1423 @@
+--- a/lua/managers/camera_manager.lua
++++ b/lua/managers/camera_manager.lua
+@@ -1,4 +1,4 @@
+-﻿-- chunkname: @lua/managers/camera_manager.lua
++-- chunkname: @lua/managers/camera_manager.lua
+ 
+ require("foundation/lua/util/camera_shaker")
+ 
+@@ -10,6 +10,96 @@
+ local HORIZONTALIZE = 0.9
+ local LISTENER_BIAS = 0.4
+ local LISTENER_OFFSET = 2
++
++-- [TPV] Third person (Vita lite). The original top-down camera keeps running
++-- as an invisible "gameplay view": every screen-based rule in the game
++-- (enemy fire, spawns, patrols, respawn, keep-inside-screen) still uses it.
++-- Only the rendered camera is moved behind the local helldiver.
++local TPV = {
++	enabled = true,
++	in_ship = true, -- also on the Super Destroyer (walking around between missions)
++	distance = 4.2, -- metres behind the pivot
++	height = 1.75, -- pivot height above the helldiver's feet
++	shoulder = 0.75, -- metres to the right (over-the-shoulder)
++	fov = 62, -- vertical fov in degrees
++	pitch = 10, -- starting downward look in degrees
++	pitch_min = 0, -- no looking above the horizon (keeps the view distance short)
++	pitch_max = 40,
++	yaw_speed = 3.2, -- rad/s at full right-stick deflection
++	pitch_speed = 1.6,
++	deadzone = 0.15,
++	pivot_follow = 18, -- higher = tighter pivot follow
++	blend_speed = 4, -- top-down <-> third-person transition
++	unseen_timeout = 1, -- s without local input before falling back to top-down
++	far_range = 60, -- metres; nothing further away is drawn (performance)
++	collision_margin = 0.3,
++	-- ray filters for camera collision, all checked against the game's
++	-- physics settings. "player_mover" hits whatever stops the player
++	-- walking (ship walls have no other collision).
++	collision_filters = {
++		"player_mover",
++		"default",
++		"spawn_check"
++	},
++	ship_distance = 3, -- closer camera on the Super Destroyer
++	ship_shoulder = 0.55,
++	ship_floor_depth = 5, -- metres below the camera to look for the ship's floor
++	ship_min_arm = 0.7,
++	ship_floor_points = 4,
++	mech_distance = 8, -- exosuit camera
++	mech_height = 4.5,
++	mech_shoulder = 0.4,
++	mech_follow = 5, -- how fast the mech camera swings behind the mech
++	mech_turn = 1.2, -- right stick turns the mech this far ahead (radians)
++	-- Sky backdrop: the levels have no sky (they were only ever seen from
++	-- above) and the Vita doesn't clear the screen, so empty sky smears.
++	-- A gradient wall is drawn just inside the view distance.
++	sky = true,
++	sky_horizon = {
++		168,
++		178,
++		186
++	},
++	sky_zenith = {
++		82,
++		108,
++		142
++	},
++	-- Fog: see-through layers between fog_start and the view distance, so
++	-- things fade in instead of popping in at 60 m.
++	fog = true,
++	fog_start = 36, -- fog only over the last stretch before the view limit
++	fog_layers = 10, -- more, fainter layers = smoother fog (each costs one full-screen blend)
++	fog_alpha = 30, -- 0-255 per layer
++	fog_top_solid = 4, -- degrees above the horizon where the fog starts to thin
++	fog_top_fade = 12, -- degrees above the horizon where it is gone
++	sky_bands = 40,
++	sun = true, -- sun disc on dawn/day/dusk missions
++	sun_size = 1.6, -- degrees (radius)
++	stars = true, -- starfield on night missions
++	star_count = 260,
++	jump_height = 4, -- jump pack arc height (CharacterStateJump)
++	jump_follow = 0.5, -- share of the arc the camera rises with
++	jump_pullback = 0.55, -- metres pulled back per metre of arc (keeps the feet's spot on screen)
++	-- read each level's real haze colour for the fog and sky horizon
++	level_haze = true,
++	haze_ease = 0.05, -- share of the way to the new haze colour per frame (90% in ~1.5 s)
++	debug_haze = false, -- true: shows the haze lookup under the compass
++	spawn_hold = 3.5, -- seconds of top-down after a new helldiver appears (hellpod drop)
++	-- Compass strip at the top of the HUD (north = up on the mission map)
++	compass = true,
++	compass_y = 676, -- in the HUD's 1280x720 layout, y up from the bottom
++	compass_width = 520,
++	compass_range = 100, -- degrees shown either side of centre
++	compass_color = {
++		255,
++		232,
++		170
++	},
++	aim_on_look = false -- true: moving the right stick also makes you aim (slower, no sprint)
++}
++
++CameraManager.TPV = TPV
+ 
+ function CameraManager:init(viewport_proxy, fov, distance, angle, spin, generated_level)
+ 	self.targets = {}
+@@ -81,6 +171,8 @@
+ 
+ 	self.position_limit = nil
+ 
++	self:tp_init(world)
++
+ 	Debug.console:register_plugin("camera_manager", self:setup_console_plugin())
+ 
+ 	self.debug_drawer = Debug.drawer("camera", true)
+@@ -94,6 +186,24 @@
+ 	self.camera_shaker:destroy_object()
+ 
+ 	self.camera_particles = nil
++	if self.tp_sky_gui and self.tp_world then
++		pcall(World.destroy_gui, self.tp_world, self.tp_sky_gui)
++	end
++
++	if self.tp_compass then
++		pcall(function()
++			self.tp_compass:destroy()
++		end)
++	end
++
++	self.tp_compass = nil
++	self.tp_compass_failed = nil
++	self.tp_sky_gui = nil
++	self.tp_world = nil
++	self.tp_unit = nil
++	self.tp_vehicle = nil
++	self.tp_rays = nil
++	self.tp_active = false
+ end
+ 
+ function CameraManager:set_limit_function(func)
+@@ -510,14 +620,17 @@
+ 	end
+ 
+ 	ScatterSystem.move_observer(self.scatter_system, self.observer_id, ground_pos + Vector3(0, 0, 10))
+-	Camera.set_local_position(camera, camera_unit, current_pos)
+-	Camera.set_local_rotation(camera, camera_unit, rot)
+-
+-	if self.fov ~= self.prev_fov then
+-		Camera.set_vertical_fov(camera, self.fov)
+-	end
+-
+-	self.prev_fov = self.fov
++
++	local render_pos, render_rot, render_fov = self:tp_update(dt, current_pos, rot, camera)
++
++	Camera.set_local_position(camera, camera_unit, render_pos)
++	Camera.set_local_rotation(camera, camera_unit, render_rot)
++
++	if render_fov ~= self.prev_fov then
++		Camera.set_vertical_fov(camera, render_fov)
++	end
++
++	self.prev_fov = render_fov
+ 
+ 	local world_proxy = viewport:get_world_proxy()
+ 	local world = world_proxy:get_world()
+@@ -530,6 +643,13 @@
+ 
+ 	local listener_offset = Vector3(LISTENER_OFFSET, LISTENER_OFFSET, 0)
+ 	local midpoint = Vector3.lerp(ground_pos, current_pos, LISTENER_BIAS) + listener_offset
++
++	if self.tp_weight > 0.5 and self.tp_pivot then
++		-- [TPV] hear from the helldiver's head, facing the view direction
++		rot = Quaternion(Vector3.up(), self.tp_yaw or self.follow_spin)
++		midpoint = Vector3Aux.unbox(self.tp_pivot)
++	end
++
+ 	local pose = Matrix4x4.from_quaternion_position(rot, midpoint)
+ 
+ 	TimpaniWorld.set_listener(self.timpani_world, 0, pose)
+@@ -541,6 +661,1197 @@
+ 	end
+ end
+ 
++-- [TPV] ---------------------------------------------------------------
++
++function CameraManager:tp_init(world)
++	self.tp_unit = nil
++	self.tp_unseen = 1000
++	self.tp_look = {
++		z = 0,
++		x = 0,
++		y = 0
++	}
++	self.tp_weight = 0
++	self.tp_active = false
++	self.tp_yaw = nil
++	self.tp_pitch = math.rad(TPV.pitch)
++	self.tp_pivot = nil
++	self.tp_arm = nil
++	self.tp_far_on = false
++	self.tp_mode = nil
++	self.tp_vehicle = nil
++	self.tp_rays = {}
++	self.tp_world = world
++	self.tp_sky_gui = nil
++	self.tp_view_pos = nil
++	self.tp_view_fwd = nil
++
++	self:tp_install_screen_fix()
++
++	if TPV.sky then
++		local ok, gui = pcall(World.create_world_gui, world, Matrix4x4.identity(), 1, 1, "immediate")
++
++		if ok then
++			self.tp_sky_gui = gui
++		end
++	end
++
++	-- One async ray per collision filter; the camera stops at the nearest hit.
++	for _, filter in ipairs(TPV.collision_filters) do
++		local entry = {
++			pending = false,
++			wait = 0
++		}
++
++		local function callback(hit, position, distance, normal, actor)
++			entry.pending = false
++
++			if hit and distance and distance > 0.15 then
++				entry.hit = distance
++			else
++				entry.hit = nil
++			end
++		end
++
++		local ok, ray = pcall(function()
++			return PhysicsWorld.make_raycast(World.physics_world(world), callback, "closest", "collision_filter", filter)
++		end)
++
++		if ok and ray then
++			entry.ray = ray
++			self.tp_rays[#self.tp_rays + 1] = entry
++		end
++	end
++
++	-- Ship only: downward rays at fixed points along the camera arm. Parts
++	-- of the ship the player can't reach (the glass) have no collision, so
++	-- instead the camera may only sit where there is walkable floor below.
++	self.tp_floor = {}
++
++	for k = 1, TPV.ship_floor_points do
++		local probe = {
++			pending = false,
++			wait = 0,
++			hit = true
++		}
++
++		local function floor_callback(hit)
++			probe.pending = false
++			probe.hit = hit and true or false
++		end
++
++		local ok, ray = pcall(function()
++			return PhysicsWorld.make_raycast(World.physics_world(world), floor_callback, "closest", "collision_filter", "player_mover")
++		end)
++
++		if ok and ray then
++			probe.ray = ray
++			self.tp_floor[k] = probe
++		else
++			self.tp_floor = nil
++
++			break
++		end
++	end
++end
++
++-- Ship: the arm may reach the furthest probe point that has floor under it,
++-- counting outwards from the helldiver and stopping at the first gap.
++function CameraManager:tp_floor_limit(pivot, arm_dir, arm_len, dt)
++	local probes = self.tp_floor
++
++	if not probes then
++		return arm_len
++	end
++
++	local n = #probes
++	local limit = arm_len
++
++	for k = 1, n do
++		local probe = probes[k]
++
++		if probe.pending then
++			probe.wait = probe.wait + dt
++
++			if probe.wait > 0.5 then
++				probe.pending = false
++			end
++		end
++
++		if not probe.pending then
++			local from = pivot + arm_dir * (arm_len * k / n)
++			local ok = pcall(function()
++				probe.ray:cast(from, Vector3(0, 0, -1), TPV.ship_floor_depth)
++			end)
++
++			if ok then
++				probe.pending = true
++				probe.wait = 0
++			else
++				self.tp_floor = nil
++
++				return arm_len
++			end
++		end
++	end
++
++	for k = 1, n do
++		if not probes[k].hit then
++			limit = math.max(TPV.ship_min_arm, arm_len * (k - 1) / n)
++
++			break
++		end
++	end
++
++	return limit
++end
++-- Called every frame by InputComponent for the locally controlled helldiver.
++-- mode: nil (on foot), "mech" (vehicle = the exosuit) or "off" (hellpod
++-- landing, cutscenes, death: original camera).
++function CameraManager:tp_register(unit, look, mode, vehicle)
++	if unit ~= self.tp_last_unit then
++		-- a new helldiver: it is still dropping in its hellpod
++		self.tp_last_unit = unit
++		self.tp_spawn_timer = TPV.spawn_hold
++	end
++
++	self.tp_unit = unit
++	self.tp_unseen = 0
++	self.tp_mode = mode
++	self.tp_vehicle = vehicle
++
++	Vector3Aux.box(self.tp_look, look or Vector3.zero())
++end
++
++function CameraManager:tp_mech_unit()
++	if self.tp_mode == "mech" and self.tp_vehicle and Unit.alive(self.tp_vehicle) then
++		return self.tp_vehicle
++	end
++end
++
++local function tp_yaw_of(unit)
++	local f = Quaternion.forward(Unit.world_rotation(unit, 0))
++
++	return math.atan2(-f.x, f.y)
++end
++
++local function tp_wrap(a)
++	while a > math.pi do
++		a = a - math.pi * 2
++	end
++
++	while a < -math.pi do
++		a = a + math.pi * 2
++	end
++
++	return a
++end
++
++function CameraManager:tp_is_active()
++	return self.tp_active == true
++end
++
++-- Yaw that stick input should be rotated by.
++function CameraManager:tp_input_yaw()
++	if self.tp_active and self.tp_yaw then
++		return self.tp_yaw
++	end
++
++	return self.follow_spin
++end
++
++local function tp_curve(v)
++	local a = math.abs(v)
++	local dz = TPV.deadzone
++
++	if a < dz then
++		return 0
++	end
++
++	a = (a - dz) / (1 - dz)
++
++	return (v < 0 and -1 or 1) * a * a
++end
++
++function CameraManager:tp_set_far_range(camera, on)
++	if not Camera.set_far_range then
++		return
++	end
++
++	if on then
++		if not self.tp_far_on and self.tp_far_default == nil and Camera.far_range then
++			local ok, v = pcall(Camera.far_range, camera)
++
++			if ok then
++				self.tp_far_default = v
++			end
++		end
++
++		-- The game culls only by what the camera frustum contains and its meshes
++		-- were made for a top-down view (no distance LODs), so a level-deep
++		-- view renders everything at full detail. Cap the view distance, every
++		-- frame in case something else resets it.
++		pcall(Camera.set_far_range, camera, TPV.far_range)
++
++		self.tp_far_on = true
++	elseif not on and self.tp_far_on then
++		if self.tp_far_default then
++			pcall(Camera.set_far_range, camera, self.tp_far_default)
++		end
++
++		self.tp_far_on = false
++	end
++end
++
++-- Jump pack: the game moves the helldiver's position in a straight line along
++-- the ground and the 4 m arc is only in the animation, so the camera would
++-- stay low while the body flies out of view. Returns the arc height from the
++-- jump's own timer (CharacterStateJump: 1.4 s, 4 m), which is smooth.
++-- The camera only follows part of it and pulls back (tp_update): the engine
++-- culls the helldiver's meshes by bounds around that ground position, so the
++-- ground spot has to stay on screen or the body flickers out at the peak.
++local TP_JUMP_TIME = 1.4
++
++function CameraManager:tp_jump_lift(unit)
++	local ok, lift = pcall(function()
++		-- the master copy holds the live state machine (as Hud/CharacterComponent read it)
++		local cstate = EntityAux.state_master and EntityAux.state_master(unit, "character") or EntityAux.state(unit, "character")
++		local jumping = cstate and CharacterStateJump and cstate.current_state == CharacterStateJump and cstate.jump_state == 4 and cstate.jump_timer
++
++		if not jumping then
++			return 0
++		end
++
++		local p = math.clamp((TP_JUMP_TIME - cstate.jump_timer) / TP_JUMP_TIME, 0, 1)
++
++		return TPV.jump_height * 4 * p * (1 - p)
++	end)
++
++	return ok and lift or 0
++end
++function CameraManager:tp_state_allowed()
++	return self.state == "follow" or TPV.in_ship and self.state == "follow_menu"
++end
++
++-- Takes the top-down (gameplay) pose and returns the pose to render.
++function CameraManager:tp_update(dt, virt_pos, virt_rot, camera)
++	self.tp_unseen = self.tp_unseen + dt
++
++	local unit = self.tp_unit
++
++	if unit and not Unit.alive(unit) then
++		self.tp_unit = nil
++		unit = nil
++	end
++
++	local holding = false
++
++	if self.tp_spawn_timer and self.tp_spawn_timer > 0 then
++		self.tp_spawn_timer = self.tp_spawn_timer - dt
++		holding = self.state == "follow"
++	end
++
++	local want = TPV.enabled and self:tp_state_allowed() and unit ~= nil and self.tp_unseen < TPV.unseen_timeout and self.tp_mode ~= "off" and not holding
++	local mech = want and self:tp_mech_unit()
++
++	if want and not self.tp_yaw then
++		self.tp_yaw = self.follow_spin
++		self.tp_pitch = math.rad(TPV.pitch)
++	end
++
++	local w = self.tp_weight
++
++	if want then
++		w = math.min(1, w + dt * TPV.blend_speed)
++	else
++		w = math.max(0, w - dt * TPV.blend_speed)
++	end
++
++	self.tp_weight = w
++	self.tp_active = want
++
++	if w <= 0 then
++		self.tp_yaw = nil
++		self.tp_pivot = nil
++		self.tp_arm = nil
++
++		self:tp_set_far_range(camera, false)
++
++		return virt_pos, virt_rot, self.fov
++	end
++
++	if want then
++		local look = Vector3Aux.unbox(self.tp_look)
++		local yaw
++
++		if mech then
++			-- mechs turn slowly: the camera swings behind the mech instead of
++			-- the stick turning the camera (the stick turns the mech itself)
++			local target = tp_yaw_of(mech)
++
++			yaw = self.tp_yaw + tp_wrap(target - self.tp_yaw) * math.min(1, dt * TPV.mech_follow)
++		else
++			yaw = self.tp_yaw - tp_curve(look.x) * TPV.yaw_speed * dt
++		end
++
++		self.tp_yaw = tp_wrap(yaw)
++		self.tp_pitch = math.clamp(self.tp_pitch - tp_curve(look.y) * TPV.pitch_speed * dt, math.rad(TPV.pitch_min), math.rad(TPV.pitch_max))
++	end
++
++	local distance, height, shoulder = TPV.distance, TPV.height, TPV.shoulder
++
++	if mech then
++		distance, height, shoulder = TPV.mech_distance, TPV.mech_height, TPV.mech_shoulder
++	elseif self.state == "follow_menu" then
++		distance, shoulder = TPV.ship_distance, TPV.ship_shoulder
++	end
++
++	local yaw_rot = Quaternion(Vector3.up(), self.tp_yaw or self.follow_spin)
++	local rot_tp = Quaternion.multiply(yaw_rot, Quaternion(Vector3(-1, 0, 0), self.tp_pitch))
++	local pivot_goal
++
++	if mech then
++		pivot_goal = Unit.world_position(mech, 0) + Vector3(0, 0, height)
++	elseif unit then
++		local lift = self:tp_jump_lift(unit)
++
++		self.tp_jumping = lift > 0
++
++		pivot_goal = Unit.world_position(unit, 0) + Vector3(0, 0, height + lift * TPV.jump_follow)
++		distance = distance + lift * TPV.jump_pullback
++	elseif self.tp_pivot then
++		pivot_goal = Vector3Aux.unbox(self.tp_pivot)
++	else
++		pivot_goal = virt_pos
++	end
++
++	local pivot = self.tp_pivot and Vector3Aux.unbox(self.tp_pivot) or pivot_goal
++
++	if Vector3.distance_squared(pivot, pivot_goal) > 100 then
++		pivot = pivot_goal
++	else
++		pivot = pivot + (pivot_goal - pivot) * math.min(1, dt * TPV.pivot_follow)
++	end
++
++	self.tp_pivot = Vector3Aux.box(self.tp_pivot or {}, pivot)
++
++	local arm = Quaternion.rotate(rot_tp, Vector3(shoulder, -distance, 0))
++	local arm_len = Vector3.length(arm)
++	local arm_dir = arm / arm_len
++
++	-- Camera collision: async rays from just outside the pivot towards the
++	-- camera, one per collision filter; the nearest hit wins.
++	local nearest
++	local i = 1
++	local rays = self.tp_rays or {}
++	-- in a mech, start past the mech's own body so the ray doesn't hit it
++	local start = mech and 3 or 0.7
++
++	while i <= #rays do
++		local entry = rays[i]
++		local keep = true
++
++		if entry.pending then
++			entry.wait = entry.wait + dt
++
++			if entry.wait > 0.5 then
++				entry.pending = false
++				entry.hit = nil
++			end
++		end
++
++		if not entry.pending then
++			local ray = entry.ray
++			local ok = pcall(function()
++				ray:cast(pivot + arm_dir * start, arm_dir, math.max(0.1, arm_len - start + TPV.collision_margin))
++			end)
++
++			if ok then
++				entry.pending = true
++				entry.wait = 0
++			else
++				keep = false
++			end
++		end
++
++		if keep then
++			if entry.hit and (not nearest or entry.hit < nearest) then
++				nearest = entry.hit
++			end
++
++			i = i + 1
++		else
++			table.remove(rays, i)
++		end
++	end
++
++	self.tp_hit_distance = nearest
++
++	local allowed = arm_len
++
++	if nearest then
++		allowed = math.max(mech and 3 or 0.7, math.min(arm_len, nearest + start - TPV.collision_margin))
++	end
++
++	if self.state == "follow_menu" and not mech then
++		allowed = math.min(allowed, self:tp_floor_limit(pivot, arm_dir, arm_len, dt))
++	end
++
++	local current = self.tp_arm or allowed
++
++	if allowed < current then
++		current = allowed
++	else
++		-- ease out slowly after a wall, but keep pace with a jump's pullback
++		current = current + (allowed - current) * math.min(1, dt * (self.tp_jumping and 12 or 3))
++	end
++
++	self.tp_arm = current
++
++	local cam_tp = pivot + arm_dir * current
++	local s = w * w * (3 - 2 * w)
++	local pos = Vector3.lerp(virt_pos, cam_tp, s)
++	local rot = Quaternion.lerp(virt_rot, rot_tp, s)
++	local fov = math.lerp(self.fov, math.rad(TPV.fov), s)
++
++	-- view cap on missions only: the ship is small and its windows show
++	-- planets far beyond 60 m
++	self:tp_set_far_range(camera, self.state == "follow")
++
++	if self.state == "follow" then
++		self:tp_draw_sky(pos, rot, fov)
++
++		if s > 0.5 then
++			self:tp_draw_compass(self.tp_yaw or self.follow_spin, (s - 0.5) * 2)
++		end
++	end
++
++	-- the view actually rendered, for the world_to_screen fix below
++	self.tp_view_pos = Vector3Aux.box(self.tp_view_pos or {}, pos)
++	self.tp_view_fwd = Vector3Aux.box(self.tp_view_fwd or {}, Quaternion.forward(rot))
++
++	return pos, rot, fov
++end
++
++-- HUD markers (NPC "!", interact prompts, objective icons) use
++-- Camera.world_to_screen, which also returns a position for points BEHIND the
++-- camera, mirrored onto the screen. Top-down nothing was ever behind the
++-- camera; in third person those markers would float in the sky. While third
++-- person is on, points behind the view are sent far off-screen instead.
++function CameraManager:tp_install_screen_fix()
++	if not (Camera and Camera.world_to_screen) or Camera.tp_original_world_to_screen then
++		return
++	end
++
++	local original = Camera.world_to_screen
++
++	Camera.tp_original_world_to_screen = original
++	Camera.world_to_screen = function(camera, position, ...)
++		local result = original(camera, position, ...)
++		local cm = CameraManager
++
++		if cm and cm.tp_weight and cm.tp_weight > 0 and cm.tp_view_pos and position then
++			local ok, behind = pcall(function()
++				local rel = position - Vector3Aux.unbox(cm.tp_view_pos)
++
++				return Vector3.dot(rel, Vector3Aux.unbox(cm.tp_view_fwd)) < 0.05
++			end)
++
++			if ok and behind then
++				return Vector3(-100000, -1, -100000)
++			end
++		end
++
++		return result
++	end
++end
++
++-- Draws one camera-facing rectangle centred on the view axis at distance d.
++-- The world gui's plane convention isn't documented, so it is drawn for both
++-- possible conventions: the wrong one lies in a plane through the eye and
++-- covers no pixels.
++function CameraManager:tp_view_rect(gui, center, rot, rot_alt, x0, y0, w, h, layer, color)
++	local offset = Vector3(x0, y0, 0)
++	local size = Vector2(w, h)
++
++	Gui.rect_3d(gui, Matrix4x4.from_quaternion_position(rot, center), offset, layer, size, color)
++	Gui.rect_3d(gui, Matrix4x4.from_quaternion_position(rot_alt, center), offset, layer, size, color)
++end
++
++local TP_COMPASS_WORLD = "game_world"
++local TP_COMPASS_GUI = "tpv_compass"
++local TP_COMPASS_MARKS = {
++	{ 0, "N", true },
++	{ 45, "NE" },
++	{ 90, "E", true },
++	{ 135, "SE" },
++	{ 180, "S", true },
++	{ 225, "SW" },
++	{ 270, "W", true },
++	{ 315, "NW" }
++}
++
++-- The game's own HUD class and fonts, drawn in the HUD's world.
++function CameraManager:tp_compass_gui()
++	if not (HdGui and WorldManager and FontSettings) then
++		return nil
++	end
++
++	if self.tp_compass and WorldManager:has_gui(TP_COMPASS_WORLD, TP_COMPASS_GUI) then
++		return self.tp_compass
++	end
++
++	if self.tp_compass_failed then
++		return nil
++	end
++
++	local ok, hd_gui = pcall(function()
++		local g = HdGui(TP_COMPASS_WORLD, TP_COMPASS_GUI, {
++			"hud/hud",
++			"fonts/fonts"
++		})
++
++		g:add_fonts(FontSettings.fonts)
++		g:set_current_font("body_large")
++
++		return g
++	end)
++
++	if ok and hd_gui then
++		self.tp_compass = hd_gui
++	else
++		self.tp_compass = nil
++		self.tp_compass_failed = true
++	end
++
++	return self.tp_compass
++end
++
++function CameraManager:tp_draw_compass(yaw, alpha)
++	if not TPV.compass then
++		return
++	end
++
++	local g = self:tp_compass_gui()
++
++	if not g then
++		return
++	end
++
++	local ok = pcall(function()
++		-- bearing clockwise from north, in degrees. North is "up" on the
++		-- top-down view and the mission map (the follow camera's spin).
++		local bearing = math.deg((self.follow_spin or 0) - yaw) % 360
++		local c = TPV.compass_color
++		local cx = 640
++		local y = TPV.compass_y
++		local half = TPV.compass_width * 0.5
++		local range = TPV.compass_range
++		local a = 255 * alpha
++
++		-- base line and centre notch
++		g:rect(Vector3(cx - half, y, 50), Vector2(half * 2, 2), Color(a * 0.6, c[1], c[2], c[3]))
++
++		-- TEST BUILD: what the level haze lookup found (screenshot this)
++		if TPV.debug_haze and self.tp_haze_info then
++			local raw = self.tp_haze_raw
++			local level = self.generated_level
++			local line1 = "haze: " .. self.tp_haze_info
++			local line2 = string.format("%s %s  raw %s", tostring(level and level.environment_name), tostring(level and level.time_of_day), raw and string.format("%.3f %.3f %.3f", raw[1], raw[2], raw[3]) or "-")
++			local body = g.fonts.body_large or g.current_font
++
++			g:text(string.sub(line1, 1, 110), Vector3(cx - half, y - 26, 52), Color(a, 255, 255, 255), body.font, body.font_size * 0.7, body.material)
++			g:text(line2, Vector3(cx - half, y - 44, 52), Color(a, 255, 255, 255), body.font, body.font_size * 0.7, body.material)
++
++			for k, line in ipairs(self.tp_haze_keys or {}) do
++				g:text(string.sub(line, 1, 170), Vector3(cx - half - 60, y - 44 - k * 16, 52), Color(a, 255, 255, 255), body.font, body.font_size * 0.6, body.material)
++			end
++		end
++		g:rect(Vector3(cx - 1, y - 9, 51), Vector2(3, 9), Color(a, c[1], c[2], c[3]))
++
++		-- ticks every 15 degrees
++		for t = 0, 345, 15 do
++			local d = (t - bearing + 540) % 360 - 180
++
++			if math.abs(d) <= range then
++				local x = cx + d / range * half
++				local fade = 1 - math.abs(d) / range
++				local h = t % 45 == 0 and 8 or 4
++
++				g:rect(Vector3(x, y + 2, 50), Vector2(2, h), Color(a * 0.8 * fade, c[1], c[2], c[3]))
++			end
++		end
++
++		-- cardinal letters in the HUD's heading font, others in body font
++		for _, mark in ipairs(TP_COMPASS_MARKS) do
++			local d = (mark[1] - bearing + 540) % 360 - 180
++
++			if math.abs(d) <= range then
++				local font_name = mark[3] and "heading" or "body_large"
++				local font = g.fonts[font_name] or g.current_font
++				local size = mark[3] and font.font_size * 0.7 or font.font_size * 0.8
++				local w = g:get_text_extents(mark[2], font.font, size, true)
++				local x = cx + d / range * half
++				local fade = 1 - (math.abs(d) / range) ^ 2
++
++				g:text(mark[2], Vector3(x - w * 0.5, y + 12, 52), Color(a * fade, c[1], c[2], c[3]), font.font, size, font.material)
++			end
++		end
++	end)
++
++	if not ok then
++		self.tp_compass_failed = true
++		self.tp_compass = nil
++	end
++end
++
++-- Sky/fog colours for this mission: environment palette x time of day.
++local TP_SKY_PALETTES = {
++	desert = {
++		{ 222, 150, 130 },
++		{ 128, 118, 140 }
++	},
++	forest = {
++		{ 172, 190, 168 },
++		{ 92, 124, 148 }
++	},
++	snow = {
++		{ 212, 222, 232 },
++		{ 132, 156, 186 }
++	},
++	city = {
++		{ 172, 172, 176 },
++		{ 96, 104, 124 }
++	}
++}
++local TP_TIME_TINT = {
++	dawn = { 0.95, 0.82, 0.78 },
++	day = { 1, 1, 1 },
++	dusk = { 0.85, 0.68, 0.62 },
++	night = { 0.28, 0.32, 0.45 }
++}
++
++-- The level's own fog colour, read from its shading environment. The
++-- environment object is owned by the viewport proxy (framework code we don't
++-- replace), so look for it there: only fields whose name contains
++-- "shading", and only accept it if the engine can read "fog_color" from it.
++local function tp_read_fog(env)
++	local ok, v = pcall(ShadingEnvironment.vector3, env, "fog_color")
++
++	if ok and v then
++		return v
++	end
++
++	-- drop the "file:line: " prefix so the reason fits on screen
++	return nil, (string.gsub(tostring(v), "^.-:%d+: ", ""))
++end
++
++-- TEST BUILD: which colour settings this object answers to
++local TP_PROBE_NAMES = {
++	"fog_color",
++	"fog_colour",
++	"sun_color",
++	"ambient_color",
++	"ambient_tint"
++}
++
++-- An engine object: the game's Lua reports engine types by name (a shading
++-- environment's type() is "shading_environment"), not as "userdata".
++local TP_PLAIN_TYPES = {
++	["nil"] = true,
++	table = true,
++	string = true,
++	number = true,
++	boolean = true,
++	["function"] = true,
++	thread = true
++}
++
++local function tp_is_object(v)
++	return not TP_PLAIN_TYPES[type(v)]
++end
++
++local function tp_probe(v)
++	local parts = {}
++
++	for _, name in ipairs(TP_PROBE_NAMES) do
++		local ok = pcall(ShadingEnvironment.vector3, v, name)
++
++		parts[#parts + 1] = name .. (ok and "=ok" or "=x")
++	end
++
++	return table.concat(parts, " ")
++end
++
++function CameraManager:tp_find_haze_env()
++	self.tp_haze_info = "searching"
++	self.tp_haze_tests = {}
++
++	if not ShadingEnvironment or not ShadingEnvironment.vector3 then
++		self.tp_haze_info = "no ShadingEnvironment API"
++
++		return nil
++	end
++
++	local seen_keys = {}
++	local function scan(t, prefix, depth)
++		if type(t) ~= "table" or depth > 2 then
++			return nil
++		end
++
++		for k, v in pairs(t) do
++			local name = tostring(k)
++
++			if depth == 0 and #seen_keys < 14 then
++				seen_keys[#seen_keys + 1] = name
++			end
++
++			local lname = string.lower(name)
++
++			if string.find(lname, "shading", 1, true) or string.find(lname, "environment", 1, true) or lname == "env" then
++				local found, err
++
++				if tp_is_object(v) then
++					found, err = tp_read_fog(v)
++				end
++
++				if #self.tp_haze_tests < 4 then
++					self.tp_haze_tests[#self.tp_haze_tests + 1] = prefix .. name .. " [" .. type(v) .. (type(v) == "string" and (" " .. v) or "") .. "] " .. (err and string.sub(err, 1, 60) or "") .. (tp_is_object(v) and not found and (" | " .. tp_probe(v)) or "")
++				end
++
++				if found then
++					return v, prefix .. name
++				elseif type(v) == "table" then
++					for k2, v2 in pairs(v) do
++						if tp_is_object(v2) and tp_read_fog(v2) then
++							return v2, prefix .. name .. "." .. tostring(k2)
++						end
++					end
++				end
++			elseif type(v) == "table" and depth < 2 and name ~= "__index" and name ~= "super" then
++				local env, path = scan(v, prefix .. name .. ".", depth + 1)
++
++				if env then
++					return env, path
++				end
++			end
++		end
++	end
++
++	local env, path = scan(self.viewport, "viewport.", 0)
++	local viewport_keys = table.concat(seen_keys, " ")
++
++	seen_keys = {}
++
++	if not env then
++		local ok, world_proxy = pcall(function()
++			return self.viewport:get_world_proxy()
++		end)
++
++		if ok then
++			env, path = scan(world_proxy, "world.", 0)
++		end
++	end
++
++	self.tp_haze_info = env and ("found " .. path) or "not found"
++	self.tp_haze_keys = env and nil or self.tp_haze_tests
++
++	return env
++end
++
++-- Returns r, g, b (0-255) of the level's haze, or nil.
++function CameraManager:tp_level_haze()
++	if not TPV.level_haze then
++		return nil
++	end
++
++	local level = self.generated_level
++
++	if self.tp_haze_level ~= level then
++		self.tp_haze_level = level
++		self.tp_haze_env = nil
++		self.tp_haze_tries = 0
++		self.tp_haze_rgb = nil
++		self.tp_haze_timer = 0
++	end
++
++	self.tp_haze_timer = (self.tp_haze_timer or 0) - 1
++
++	if self.tp_haze_timer > 0 then
++		return self.tp_haze_rgb
++	end
++
++	-- re-read every 30 frames: environment areas blend the fog over time
++	self.tp_haze_timer = 30
++
++	if not self.tp_haze_env and (self.tp_haze_tries or 0) < 5 then
++		self.tp_haze_tries = (self.tp_haze_tries or 0) + 1
++		self.tp_haze_env = self:tp_find_haze_env()
++	end
++
++	local v = self.tp_haze_env and tp_read_fog(self.tp_haze_env)
++
++	if v then
++		self.tp_haze_raw = { v.x, v.y, v.z }
++
++		local m = math.max(v.x, v.y, v.z, 0.0001)
++		-- colours can be stored brighter than 1: keep the hue
++		local scale = m > 1 and 1 / m or 1
++
++		self.tp_haze_rgb = {
++			math.floor(math.clamp(v.x * scale, 0, 1) * 255),
++			math.floor(math.clamp(v.y * scale, 0, 1) * 255),
++			math.floor(math.clamp(v.z * scale, 0, 1) * 255)
++		}
++	end
++
++	return self.tp_haze_rgb
++end
++
++function CameraManager:tp_sky_colors()
++	local level = self.generated_level
++	local key = level and tostring(level.environment_name) .. "/" .. tostring(level.time_of_day) or "none"
++	local haze = self:tp_level_haze()
++
++	if haze then
++		-- the level's haze at the horizon (and for the fog), blending into
++		-- the palette's upper sky. Eased towards each new reading (the
++		-- level's lighting blends in over the first moments of a mission),
++		-- starting from the palette so it never snaps.
++		local phz, zn = self:tp_palette_colors(level)
++		local cur = self.tp_haze_shown
++
++		if not cur or self.tp_haze_shown_level ~= level then
++			cur = {
++				phz[1],
++				phz[2],
++				phz[3]
++			}
++			self.tp_haze_shown = cur
++			self.tp_haze_shown_level = level
++		end
++
++		local k = TPV.haze_ease
++
++		for c = 1, 3 do
++			cur[c] = cur[c] + (haze[c] - cur[c]) * k
++		end
++
++		local hz = {
++			math.floor(cur[1] + 0.5),
++			math.floor(cur[2] + 0.5),
++			math.floor(cur[3] + 0.5)
++		}
++
++		self.tp_sky_key = nil
++
++		return hz, {
++			math.floor(hz[1] * 0.45 + zn[1] * 0.55),
++			math.floor(hz[2] * 0.45 + zn[2] * 0.55),
++			math.floor(hz[3] * 0.45 + zn[3] * 0.55)
++		}
++	end
++
++	self.tp_haze_shown = nil
++
++	if self.tp_sky_key ~= key then
++		self.tp_sky_hz, self.tp_sky_zn = self:tp_palette_colors(level)
++		self.tp_sky_key = key
++	end
++
++	return self.tp_sky_hz, self.tp_sky_zn
++end
++
++-- Fallback colours: environment palette x time of day.
++function CameraManager:tp_palette_colors(level)
++	local hz, zn = TPV.sky_horizon, TPV.sky_zenith
++	local palette = level and TP_SKY_PALETTES[level.environment_name]
++
++	if palette then
++		local tint = TP_TIME_TINT[level.time_of_day] or TP_TIME_TINT.day
++
++		hz, zn = {}, {}
++
++		for c = 1, 3 do
++			hz[c] = math.floor(palette[1][c] * tint[c])
++			zn[c] = math.floor(palette[2][c] * tint[c])
++		end
++	end
++
++	return hz, zn
++end
++
++-- Sun position per time of day: compass bearing (0 = map north, clockwise)
++-- and elevation above the horizon, in degrees; colour of the disc.
++local TP_SUN = {
++	dawn = { 95, 7, { 255, 196, 140 } },
++	day = { 160, 14, { 255, 248, 226 } },
++	dusk = { 265, 6, { 255, 160, 110 } }
++}
++
++-- Fixed star directions (x, y, z unit vector, brightness 0-1), generated
++-- once from a fixed seed so the sky is the same every night.
++local TP_STARS
++
++local function tp_make_stars(count)
++	local stars = {}
++	local seed = 12345
++
++	local function rnd()
++		seed = (seed * 1103515245 + 12345) % 2147483648
++
++		return seed / 2147483648
++	end
++
++	while #stars < count do
++		-- more stars low in the sky, where the camera actually looks
++		local u = rnd()
++		local z = 0.03 + u * u * 0.97
++		local a = rnd() * math.pi * 2
++		local r = math.sqrt(1 - z * z)
++		local b = rnd()
++
++		stars[#stars + 1] = {
++			r * math.cos(a),
++			r * math.sin(a),
++			z,
++			b * b
++		}
++	end
++
++	return stars
++end
++
++-- Draws a filled circle on the sky plane as horizontal strips.
++function CameraManager:tp_sky_disc(gui, center, rot, rot_alt, cx, cy, radius, strips, layer, color)
++	local h = radius * 2 / strips
++
++	for k = 0, strips - 1 do
++		local yc = -radius + (k + 0.5) * h
++		local half = math.sqrt(math.max(0, radius * radius - yc * yc))
++
++		self:tp_view_rect(gui, center, rot, rot_alt, cx - half, cy + yc - h * 0.5, half * 2, h * 1.02, layer, color)
++	end
++end
++
++function CameraManager:tp_draw_celestial(gui, pos, rot, rot_alt, fwd, up, d, half_w, half_h)
++	local level = self.generated_level
++	local time = level and level.time_of_day or "day"
++	local right = Quaternion.right(rot)
++	-- celestial objects sit just in front of the sky wall
++	local dc = d - 0.2
++	local center = pos + fwd * dc
++	local north_spin = self.follow_spin or 0
++
++	-- world direction -> offset on the sky plane (nil when not in view)
++	local function project(x, y, z)
++		local f = x * fwd.x + y * fwd.y + z * fwd.z
++
++		if f < 0.2 then
++			return nil
++		end
++
++		local t = dc / f
++		local px = (x * right.x + y * right.y + z * right.z) * t
++		local py = (x * up.x + y * up.y + z * up.z) * t
++
++		if math.abs(px) > half_w or math.abs(py) > half_h then
++			return nil
++		end
++
++		return px, py
++	end
++
++	local sun = TPV.sun and TP_SUN[time]
++
++	if sun then
++		local yaw = north_spin - math.rad(sun[1])
++		local e = math.rad(sun[2])
++		-- map north is +y rotated by the follow camera's spin
++		local hx, hy = -math.sin(yaw), math.cos(yaw)
++		local px, py = project(hx * math.cos(e), hy * math.cos(e), math.sin(e))
++
++		if px then
++			local c = sun[3]
++			local r = dc * math.tan(math.rad(TPV.sun_size))
++
++			-- soft glow: wide faint discs, then the bright disc on top
++			self:tp_sky_disc(gui, center, rot, rot_alt, px, py, r * 3.2, 12, 1, Color(22, c[1], c[2], c[3]))
++			self:tp_sky_disc(gui, center, rot, rot_alt, px, py, r * 2.1, 12, 1, Color(34, c[1], c[2], c[3]))
++			self:tp_sky_disc(gui, center, rot, rot_alt, px, py, r * 1.4, 12, 1, Color(52, c[1], c[2], c[3]))
++			self:tp_sky_disc(gui, center, rot, rot_alt, px, py, r, 14, 2, Color(255, c[1], c[2], c[3]))
++		end
++	end
++
++	if TPV.stars and time == "night" then
++		TP_STARS = TP_STARS or tp_make_stars(TPV.star_count)
++
++		-- about 1.5 screen pixels at the sky distance
++		local unit = dc * math.tan(math.rad(TPV.fov) * 0.5) * 2 / math.max(1, self.screen_resolution.height)
++
++		for k = 1, #TP_STARS do
++			local s = TP_STARS[k]
++			local px, py = project(s[1], s[2], s[3])
++
++			if px then
++				local size = unit * (1.2 + s[4] * 1.3)
++				local a = 110 + s[4] * 145
++
++				self:tp_view_rect(gui, center, rot, rot_alt, px - size * 0.5, py - size * 0.5, size, size, 1, Color(a, 235, 240, 255))
++			end
++		end
++	end
++end
++
++function CameraManager:tp_draw_sky(pos, rot, fov)
++	local gui = self.tp_sky_gui
++
++	if not gui then
++		return
++	end
++
++	local ok = pcall(function()
++		local res_w = self.screen_resolution.width
++		local res_h = self.screen_resolution.height
++		local aspect = res_w > 0 and res_h > 0 and res_w / res_h or 960 / 544
++		local fwd = Quaternion.forward(rot)
++		local up = Quaternion.up(rot)
++		local rot_alt = Quaternion.multiply(rot, Quaternion(Vector3(1, 0, 0), math.pi * 0.5))
++		local tan_v = math.tan(fov * 0.5)
++		local hz, zn = self:tp_sky_colors()
++
++		-- sky: thin gradient bands just inside the view distance (opaque,
++		-- side by side, so more bands cost no extra drawing)
++		local d = TPV.far_range - 0.5
++		local half_h = d * tan_v * 1.2
++		local half_w = half_h * aspect * 1.1
++		local center = pos + fwd * d
++		local bands = TPV.sky_bands
++		local band_h = half_h * 2 / bands
++
++		for b = 0, bands - 1 do
++			local y0 = -half_h + b * band_h
++			local dir = fwd * d + up * (y0 + band_h * 0.5)
++			local t = math.clamp(dir.z / Vector3.length(dir) * 4, 0, 1)
++			local color = Color(255, hz[1] + (zn[1] - hz[1]) * t, hz[2] + (zn[2] - hz[2]) * t, hz[3] + (zn[3] - hz[3]) * t)
++
++			self:tp_view_rect(gui, center, rot, rot_alt, -half_w, y0, half_w * 2, band_h * 1.05, 0, color)
++		end
++
++		-- sun by day, stars by night (layers 1-2, between the sky and the fog)
++		self:tp_draw_celestial(gui, pos, rot, rot_alt, fwd, up, d, half_w, half_h)
++
++		-- fog: see-through layers, far to near
++		if TPV.fog and TPV.fog_layers > 0 then
++			local n = TPV.fog_layers
++			local fa = TPV.fog_alpha
++			-- The fog only covers the ground: it stops a little above the
++			-- horizon with a soft top edge, so the sky, sun and stars stay
++			-- clear (and the Vita draws far fewer see-through pixels).
++			local hl = math.sqrt(fwd.x * fwd.x + fwd.y * fwd.y)
++			local function horizon_y(fd, elevation)
++				if hl < 0.05 then
++					return nil
++				end
++
++				local c, s = math.cos(elevation), math.sin(elevation)
++				local x, y, z = fwd.x / hl * c, fwd.y / hl * c, s
++				local f = x * fwd.x + y * fwd.y + z * fwd.z
++
++				if f < 0.05 then
++					return nil
++				end
++
++				return fd * (x * up.x + y * up.y + z * up.z) / f
++			end
++
++			local solid_e, top_e = math.rad(TPV.fog_top_solid), math.rad(TPV.fog_top_fade)
++			local strips = 4
++
++			for i = n, 1, -1 do
++				local fd = TPV.fog_start + (d - 1 - TPV.fog_start) * (i - 1) / math.max(1, n - 1)
++				local fh = fd * tan_v * 1.2
++				local fw = fh * aspect * 1.1
++				local layer = n - i + 3
++				local fc = pos + fwd * fd
++				local y_solid = horizon_y(fd, solid_e)
++				local y_top = horizon_y(fd, top_e)
++
++				if not y_solid or not y_top or y_top >= fh then
++					-- looking down (or horizon off the top): full layer
++					self:tp_view_rect(gui, fc, rot, rot_alt, -fw, -fh, fw * 2, fh * 2, layer, Color(fa, hz[1], hz[2], hz[3]))
++				elseif y_top > -fh then
++					y_solid = math.max(-fh, y_solid)
++
++					if y_solid > -fh then
++						self:tp_view_rect(gui, fc, rot, rot_alt, -fw, -fh, fw * 2, y_solid + fh, layer, Color(fa, hz[1], hz[2], hz[3]))
++					end
++
++					local sh = (y_top - y_solid) / strips
++
++					for k = 1, strips do
++						local a = fa * (1 - k / (strips + 1))
++
++						self:tp_view_rect(gui, fc, rot, rot_alt, -fw, y_solid + (k - 1) * sh, fw * 2, sh, layer, Color(a, hz[1], hz[2], hz[3]))
++					end
++				end
++			end
++		end
++	end)
++
++	if not ok then
++		-- never try again if the engine refuses
++		self.tp_sky_gui = nil
++	end
++end
++
++-- Projects onto the invisible top-down gameplay camera, so screen-based
++-- gameplay rules behave exactly as in the original game. Returns
++-- (x, depth, height-from-bottom) in screen pixels, like world_to_viewport.
++function CameraManager:tp_gameplay_world_to_screen(position)
++	local cam_pos = Vector3Aux.unbox(self.position)
++	local rot = QuaternionAux.unbox(self.rotation)
++	local rel = position - cam_pos
++	local depth = Vector3.dot(rel, Quaternion.forward(rot))
++	local rx = Vector3.dot(rel, Quaternion.right(rot))
++	local rz = Vector3.dot(rel, Quaternion.up(rot))
++	local w = self.screen_resolution.width
++	local h = self.screen_resolution.height
++	local tan_v = math.tan(self.fov * 0.5)
++	local aspect = w / h
++	local d = depth
++
++	if math.abs(d) < 0.001 then
++		d = 0.001
++	end
++
++	local x = (rx / (d * tan_v * aspect) * 0.5 + 0.5) * w
++	local z = (rz / (d * tan_v) * 0.5 + 0.5) * h
++
++	return Vector3(x, depth, z)
++end
++
++-- screen_pos = (x, depth, height-from-bottom)
++function CameraManager:tp_gameplay_screen_to_world(screen_pos)
++	local cam_pos = Vector3Aux.unbox(self.position)
++	local rot = QuaternionAux.unbox(self.rotation)
++	local w = self.screen_resolution.width
++	local h = self.screen_resolution.height
++	local tan_v = math.tan(self.fov * 0.5)
++	local aspect = w / h
++	local d = screen_pos.y
++	local rx = (screen_pos.x / w * 2 - 1) * tan_v * aspect * d
++	local rz = (screen_pos.z / h * 2 - 1) * tan_v * d
++
++	return cam_pos + Quaternion.forward(rot) * d + Quaternion.right(rot) * rx + Quaternion.up(rot) * rz
++end
++
++function CameraManager:tp_uses_gameplay_view()
++	return self.tp_weight ~= nil and self.tp_weight > 0
++end
++
++-- [/TPV] --------------------------------------------------------------
++
+ function CameraManager:get_viewport()
+ 	return self.viewport
+ end
+@@ -566,7 +1877,13 @@
+ end
+ 
+ function CameraManager:is_position_inside_frustum(position, margin_left, margin_right, margin_top, margin_bottom)
+-	local screen_pos = self.viewport:world_to_viewport(position)
++	local screen_pos
++
++	if self:tp_uses_gameplay_view() then
++		screen_pos = self:tp_gameplay_world_to_screen(position)
++	else
++		screen_pos = self.viewport:world_to_viewport(position)
++	end
+ 	local out_x = 0
+ 	local out_y = 0
+ 	local inside = true
+@@ -602,7 +1919,14 @@
+ 
+ function CameraManager:get_closest_position_outside_frustum(position, margin)
+ 	local viewport = self.viewport
+-	local screen_pos = viewport:world_to_viewport(position)
++	local use_gameplay_view = self:tp_uses_gameplay_view()
++	local screen_pos
++
++	if use_gameplay_view then
++		screen_pos = self:tp_gameplay_world_to_screen(position)
++	else
++		screen_pos = viewport:world_to_viewport(position)
++	end
+ 
+ 	margin = margin or 0
+ 
+@@ -636,7 +1960,13 @@
+ 	if inside_horizontal and inside_vertical then
+ 		local ground_pos = Vector3.zero()
+ 		local camera_pos = Vector3Aux.unbox(self.position)
+-		local proj_pos = viewport:screen_to_world(Vector3(out_x, out_y, 20))
++		local proj_pos
++
++		if use_gameplay_view then
++			proj_pos = self:tp_gameplay_screen_to_world(Vector3(out_x, 20, out_y))
++		else
++			proj_pos = viewport:screen_to_world(Vector3(out_x, out_y, 20))
++		end
+ 		local dir = proj_pos - camera_pos
+ 
+ 		if dir.z < 0 then

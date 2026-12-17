@@ -1,0 +1,14 @@
+# Game-derived files: never commit (copyright Arrowhead / Sony)
+originals/
+*.bin
+*.luac
+decomp/
+work/
+
+# Build outputs and downloaded tools
+dist/
+toolchain/
+*.elf
+*.velf
+*.suprx
+__pycache__/

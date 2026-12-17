@@ -1,0 +1,179 @@
+--- a/lua/components/input_component.lua
++++ b/lua/components/input_component.lua
+@@ -1,4 +1,4 @@
+-﻿-- chunkname: @lua/components/input_component.lua
++-- chunkname: @lua/components/input_component.lua
+ 
+ InputComponent = class("InputComponent", "BaseComponent")
+ 
+@@ -398,7 +398,54 @@
+ 				end
+ 			end
+ 
+-			local spin = Quaternion(Vector3.up(), CameraManager.follow_spin)
++			-- [TPV] this is the locally controlled helldiver: the camera follows it
++			-- and the right stick steers the camera instead of aiming directly.
++			local tp_active = false
++			local tp_mech
++			local tp_in_map = false
++
++			if CameraManager.tp_register and state.pad_number ~= _G.KEYBOARD_MOUSE_PAD_NUMBER then
++				local tp_mode
++				-- the master copy holds the live state machine (as Hud/CharacterComponent read it)
++				local ok, cstate = pcall(function()
++					return EntityAux.state_master and EntityAux.state_master(unit, "character") or EntityAux.state(unit, "character")
++				end)
++
++				if ok and type(cstate) == "table" then
++					local current = cstate.current_state
++
++					-- the map pans with the left stick: keep that north-up
++					local ok3, hud_state = pcall(function()
++						return CharacterComponent.get_hud_state(unit)
++					end)
++
++					tp_in_map = ok3 and hud_state == "map"
++
++					-- hellpod landing (intro animation), cutscenes, extraction, death
++					if current ~= nil and (current == CharacterStateCutscene or current == CharacterStateExtract or current == CharacterStateSleep or current == CharacterStateDead) then
++						tp_mode = "off"
++					end
++
++					local seat = cstate.current_seat_unit
++
++					if not tp_mode and seat and Unit.alive(seat) then
++						local ok2, vehicle_type = pcall(function()
++							return LoadoutSettings.get_upgraded_settings(seat).vehicle_info.vehicle_type
++						end)
++
++						if ok2 and vehicle_type == "exosuit" then
++							tp_mode = "mech"
++							tp_mech = seat
++						end
++					end
++				end
++
++				CameraManager:tp_register(unit, input_data.aim, tp_mode, tp_mech)
++
++				tp_active = CameraManager:tp_is_active()
++			end
++
++			local spin = Quaternion(Vector3.up(), tp_active and not tp_in_map and CameraManager:tp_input_yaw() or CameraManager.follow_spin)
+ 			local move = input_data.move
+ 
+ 			move = Quaternion.rotate(spin, move)
+@@ -413,7 +460,113 @@
+ 
+ 			local aim = input_data.aim
+ 
+-			if state.pad_number ~= _G.KEYBOARD_MOUSE_PAD_NUMBER then
++			if tp_active then
++				local function amount(v)
++					if type(v) == "number" then
++						return v
++					end
++
++					return v and 1 or 0
++				end
++
++				local mech_unit = CameraManager.tp_mech_unit and CameraManager:tp_mech_unit()
++
++				if mech_unit then
++					-- [TPV] mech: the camera follows the mech, the right stick turns
++					-- the mech (aim a bit ahead of its facing), and the guns always
++					-- point where the camera looks, so there is no waiting to fire.
++					local f = Quaternion.forward(Unit.world_rotation(mech_unit, 0))
++					local flat = Vector3(f.x, f.y, 0)
++
++					if Vector3.length_squared(flat) < 0.0001 then
++						flat = Quaternion.rotate(spin, Vector3(0, 1, 0))
++					end
++
++					local x = aim and aim.x or 0
++					local turn = 0
++
++					if math.abs(x) > 0.15 then
++						turn = -(x - (x < 0 and -0.15 or 0.15)) / 0.85 * CameraManager.TPV.mech_turn
++					end
++
++					aim = Quaternion.rotate(Quaternion(Vector3.up(), turn), Vector3.normalize(flat))
++					state.tp_aim_hold = nil
++					state.tp_fire_ok = nil
++					state.tp_fire_wait = nil
++					state.tp_fire_angle = nil
++					state.tp_fire_pending = nil
++				else
++					-- [TPV] face the view direction while shooting or throwing,
++					-- otherwise face the way you run (like HELLDIVERS 2). Holding L
++					-- (stratagem menu) doesn't aim: the game can't open the menu
++					-- from the standing-aim state. The stratagem throw is done
++					-- with R, which aims.
++					local pressed = amount(input_data.fire_button) > 0.05
++					local looking = CameraManager.TPV and CameraManager.TPV.aim_on_look and aim and Vector3.length(aim) > 0.35
++					local firing = pressed or state.tp_fire_pending or amount(input_data.throw) > 0.1
++
++					if looking or firing then
++						state.tp_aim_hold = 0.4
++					elseif state.tp_aim_hold then
++						state.tp_aim_hold = state.tp_aim_hold - dt
++
++						if state.tp_aim_hold <= 0 then
++							state.tp_aim_hold = nil
++						end
++					end
++
++					if state.tp_aim_hold then
++						aim = Quaternion.rotate(spin, Vector3(0, 1, 0))
++					else
++						aim = Vector3.zero()
++					end
++
++					-- Hold the trigger until the helldiver has turned to face the
++					-- view, so shots don't spray sideways while turning. A tap that
++					-- ends before the turn is kept and fired once facing. Gives up
++					-- (fires anyway) if the turn stalls, e.g. while downed.
++					if pressed or state.tp_fire_pending then
++						if not state.tp_fire_ok then
++							local f = Quaternion.forward(Unit.world_rotation(unit, 0))
++							local flat = Vector3(f.x, f.y, 0)
++							local dot = 1
++
++							if Vector3.length_squared(flat) > 0.0001 then
++								dot = Vector3.dot(Vector3.normalize(flat), Quaternion.rotate(spin, Vector3(0, 1, 0)))
++							end
++
++							local angle = math.acos(math.max(-1, math.min(1, dot)))
++							local wait = (state.tp_fire_wait or 0) + dt
++							local stalled = wait > 0.15 and angle > (state.tp_fire_angle or 10) - 0.005
++
++							if angle < 0.25 or stalled or wait > 0.6 then
++								state.tp_fire_ok = true
++							else
++								state.tp_fire_wait = wait
++								state.tp_fire_angle = angle
++								state.tp_fire_pending = true
++								input_data.fire_button = 0
++							end
++						end
++
++						if state.tp_fire_ok then
++							if not pressed then
++								-- released before facing: fire the kept tap now
++								input_data.fire_button = 1
++								state.tp_fire_ok = nil
++								state.tp_fire_wait = nil
++								state.tp_fire_angle = nil
++							end
++
++							state.tp_fire_pending = nil
++						end
++					else
++						state.tp_fire_ok = nil
++						state.tp_fire_wait = nil
++						state.tp_fire_angle = nil
++					end
++				end
++			elseif state.pad_number ~= _G.KEYBOARD_MOUSE_PAD_NUMBER then
+ 				if state.pad_number then
+ 					if aim then
+ 						aim = Quaternion.rotate(spin, aim)
